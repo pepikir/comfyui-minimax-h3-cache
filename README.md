@@ -67,7 +67,7 @@ Per additional seed of the same prompt, 864×480, 124 frames, 20 steps, RTX 3090
 | Conditioning cached to disk | 352 s | 2.7× | yes |
 | + model & VAE kept resident | 204 s | 4.7× | yes |
 | + SageAttention | 155 s | 6.1× | no |
-| + EasyCache | 96 s | 9.9× | no |
+| + EasyCache | 96 s | 9.9× | no — [and worse than it sounds](#easycache-skips-the-steps-it-cannot-see) |
 
 The first clip of a *new* prompt still pays the encode, so it sees ~2.2× rather than 9.9×.
 
@@ -125,6 +125,80 @@ reaches. If you're on Ada or Blackwell, your mileage may genuinely differ.
 | Sage + Spectrum | 5.06 | 101 s | 1.78× |
 | EasyCache | 4.98 | 99 s | 1.81× |
 | **Sage + EasyCache** | **3.63** | **72 s** | **2.48×** |
+
+Those are speed only. **Read the next section before taking the EasyCache row.**
+
+## EasyCache skips the steps it cannot see
+
+Added 2026-08-07, after EasyCache turned out to be the dominant source of artifacts in a
+10-shot film rendered with this cache.
+
+`EasyCacheNode.execute` builds its holder with `subsample_factor=8` — **hardcoded in
+`comfy_extras/nodes_easycache.py`, not exposed as an input**. The skip decision compares
+consecutive latents *after* an 8× spatial subsample. At 1280×736 the latent is 46×80, so it
+judges "did anything change?" from a **5×10 grid**. It is blind to high-frequency detail by
+construction.
+
+Late in sampling, the changes *are* high-frequency — that is the refinement phase. The
+estimator sees a near-static coarse grid, concludes nothing is happening, and skips. Then
+`apply_cache_diff` substitutes a **stale residual** from an earlier step. Reused stale
+high-frequency residual is simply wrong detail, and it looks like crosshatch weave plus
+saturated chroma blobs on fine texture.
+
+Where the skips land gives it away. Defaults (`0.2 / 0.15 / 0.95`), 1280×736, 124 frames,
+20 steps: skipped steps **9, 11, 13, 15, 16, 18, 19** — all in the 45–95% band, none before
+step 9.
+
+### Fix: cap `end_percent` at 0.70
+
+Same seed, same conditioning, one variable, 1280×736 / 124 frames / 20 steps:
+
+| `reuse_threshold` | `end_percent` | skips | sampling | h264 bitrate |
+|---:|---:|---:|---:|---:|
+| 0.2 | 0.95 *(default)* | 7 | 369.8 s | **1.80 Mbps** |
+| **0.2** | **0.70** | 3 | 467.5 s | **1.387 Mbps** |
+| 0.05 | 0.95 | **0** | 529.5 s | 1.391 Mbps |
+| — *(no EasyCache)* | — | — | 534.2 s | 1.391 Mbps |
+
+Bitrate at fixed CRF is a decent proxy for injected grain: higher means the encoder is
+spending bits on high-frequency content that was not there before.
+
+Killing only the four *late* skips removed **all** the measurable grain — 1.387 vs the clean
+1.391 Mbps — and the result is visually indistinguishable from running without EasyCache.
+The three mid-phase skips cost nothing.
+
+On a real i2v shot conditioned on a very detailed still, re-rendering with **only**
+`end_percent 0.95 → 0.70` changed took frame 0 from **22.01 → 27.14 dB PSNR** against its
+source image (SSIM 0.665 → 0.846), and dropped bitrate 6.81 → 2.53 Mbps. The weave and
+chroma blobs disappeared entirely.
+
+### Do not lower `reuse_threshold` instead
+
+It reads like the obvious quality knob and it is not. At **0.05 the cumulative rate never
+drops below it, so nothing is skipped at all** — the output was bit-identical to running
+without the node (PSNR = ∞), for no time saved. In practice this parameter is closer to
+all-or-nothing than to a quality/speed dial.
+
+### The honest cost
+
+EasyCache's speed comes *primarily from the harmful late skips*. Capping at 0.70 keeps only
+about **31%** of its speedup (1.14× versus no cache, not 1.44×). On a 9-minute render that
+is roughly a minute. Disabling it outright is a defensible choice; SageAttention, by
+contrast, cost only ~+0.16 Mbps of grain for its 1.41×, so it is the far better trade.
+
+### Two caveats
+
+- **Engagement is content-dependent, not resolution-gated.** An earlier note of mine claimed
+  EasyCache "does not engage at 720p" based on one prompt where all 20 steps ran. On other
+  prompts at the same resolution it skips 7 of 20. The threshold is crossed based on how fast
+  the latent is moving, so **read the step trace rather than assuming**.
+- The step trace only survives if you redirect ComfyUI's stdout to a file yourself;
+  `user/comfyui_*.log` keeps `\r` progress bars and preserves only a handful of markers.
+  `verbose=True` on the node logs every skip decision.
+
+The deeper fix would be exposing `subsample_factor` so the estimator can see what it is
+judging. That means a custom node wrapping `EasyCacheHolder` rather than editing ComfyUI
+core, which an update would clobber. Not attempted here.
 
 **If your box has 8 GB of swap, grow it.** The OOM killer fires when memory *and* swap are
 both low. Loading a 21 GB model pushes idle pages to swap and fills 8 GB within minutes,
