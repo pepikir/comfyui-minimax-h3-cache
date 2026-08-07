@@ -92,10 +92,12 @@ blow up RAM, and the DiT plus VAE stay resident. That alone took decode from 67 
 
 ## Related findings
 
-**SageAttention works on H3 on Ampere — both routes.** There are open reports that H3
-produces pure noise under SageAttention
+**SageAttention is clean on H3 on Ampere up to ~56k tokens — both routes.** There are open
+reports that H3 produces pure noise under SageAttention
 ([ComfyUI #15263](https://github.com/Comfy-Org/ComfyUI/issues/15263)). That does **not**
-reproduce here. Same prompt and seed, measured:
+reproduce here — but see [the sequence-length
+caveat](#the-sequence-length-caveat-my-original-claim-was-underspecified) before reading
+this as "sage is fine." Same prompt and seed, measured:
 
 | path | s/it | PSNR vs no-sage | output |
 |---|---:|---:|---|
@@ -114,6 +116,49 @@ The likely explanation for the noise reports is architecture or version: `sageat
 1.0.6 on sm_86 uses the Triton INT8-QK / FP16-PV kernels, whereas sm_89+ and Blackwell with
 sageattention 2.x dispatch to FP8-PV CUDA kernels — a different kernel that Ampere never
 reaches. If you're on Ada or Blackwell, your mileage may genuinely differ.
+
+### The sequence-length caveat: my original claim was underspecified
+
+Added 2026-08-07. **[@AI4VFX](https://github.com/Comfy-Org/ComfyUI/issues/15263), who filed
+the issue, pushed back on this and was right.** My table above was measured at 864×480 /
+124 frames. Counting tokens the way the model sees them —
+`ceil(frames/4) * (W/32) * (H/32)`, from the VAE's 16×/4× compression and the DiT's (1,2,2)
+patchify — that is **12,555 tokens**. The noise they reported appears at **185,640**.
+
+So "Ampere is fine" and "short sequences are fine" were *the same experiment* in my data.
+My result could not distinguish them, and the original wording did not say so.
+
+| run | arch | tokens | result |
+|---|---|---:|---|
+| 864×480 / 124 f — the table above | Ampere sm_86 | 12,555 | clean |
+| 1280×736 / 124 f | Ampere sm_86 | 28,520 | clean |
+| **1280×736 / 243 f** | **Ampere sm_86** | **56,120** | **clean** |
+| 1920×1088 / 124 f | Blackwell sm_120 | 63,240 | clean |
+| 1216×704 / 736 f | Blackwell sm_120 | 153,824 | clean |
+| **1920×1088 / 362 f** | **Blackwell sm_120** | **185,640** | **noise** |
+
+Note the 1216×704 / 736 f row: 6× the frames of the row above it and still clean, so it is
+not frame count on its own.
+
+**What I can now claim:** clean on Ampere up to **56,120 tokens**, verified. Above that,
+untested — not proven fine.
+
+**The test that would settle it is not reachable at H3's own limits.** At the model's canvas
+cap (768·1344 pixels) and the top of its trained frame range (362), the maximum is
+**91,728 tokens** at 1344×768 — 49% of the failure point. Hitting ~184k at 1280×736 needs
+roughly 800 frames (33 s), more than 2× beyond the trained range. Reproducing it means going
+*above* `MAX_PIXELS`, i.e. running their exact 1920×1088 / 362 f. So a single run at sane
+settings cannot separate "Ampere kernels are fine" from "short sequences are fine" — on
+either side.
+
+Their evidence carries its own confound, which they volunteered: the noisy graph also had a
+`PathchSageAttentionKJ` node forced to `sageattn_qk_int8_pv_fp8_cuda++` rather than `auto`,
+while their later clean runs used the plain global flag. Long sequence and forced FP8-PV
+kernel are still two live suspects, narrowed but not separated.
+
+Their config for the record: RTX PRO 6000 Blackwell 96 GB (sm_120), sageattention
+`2.2.0+cu130torch2.9.0andhigher.post4`, **bf16** checkpoint and bf16 text encoder — a
+different architecture, sage major version *and* checkpoint from mine.
 
 **Accelerator comparison**, same seed, model resident:
 
