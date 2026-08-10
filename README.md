@@ -8,6 +8,12 @@ the same time. Encode the prompt once, then sample as many seeds as you like wit
 steps). Output is bit-identical to an uncached run — verified PSNR ∞ against the same
 prompt and seed, not an approximation like EasyCache or Spectrum.
 
+> **Update 2026-08-11:** a **step-distill Turbo LoRA** now exists for H3 and it is a bigger
+> lever than anything else here — a 5 s 720p clip went **11.7 min → 4.52 min** on the same
+> 24 GB card. It applies cleanly to the quantized `int8_convrot` checkpoint (208/208
+> modules). See [Update 2026-08-11](#update-2026-08-11--a-step-distill-lora-now-exists-and-it-reframes-everything-below)
+> for the full stack, the 10/6/4-step ladder, storage measurements, and five measured dead ends.
+
 ---
 
 ## The problem
@@ -172,6 +178,96 @@ different architecture, sage major version *and* checkpoint from mine.
 | **Sage + EasyCache** | **3.63** | **72 s** | **2.48×** |
 
 Those are speed only. **Read the next section before taking the EasyCache row.**
+
+## Update 2026-08-11 — a step-distill LoRA now exists, and it reframes everything below
+
+When this repo was written, H3 shipped **guidance**-distilled only and there was no
+step-distill LoRA. There is now, and it is the single biggest lever on this hardware —
+bigger than every cache trick in this README combined.
+
+Measured on the same box (RTX 3090, sm_86, 24 GB, 31 GB system RAM), 1280×736,
+124 frames (5.17 s), seed 101:
+
+| stack | encode | sample | decode | total |
+|---|---:|---:|---:|---:|
+| 20 steps, no sage, models on HDD | 90.3 s | ~37 min* | ~81 s | ~40 min* |
+| 20 steps, sage, HDD (previous best) | 87.1 s | 534.2 s | 81.1 s | **11.7 min** |
+| **10 steps, full stack, models on NVMe** | **25.0 s** | **186.1 s** | **60.0 s** | **4.52 min** |
+
+\* projected from a measured 111.7 s/it; that run was aborted after step 1.
+
+**The full stack, in graph order:**
+
+```
+UNETLoader → LoraLoaderModelOnly → MiniMaxH3SigmaShift → SpectrumApplyMiniMaxH3
+           → EasyCache → {BasicScheduler, BasicGuider}      (--use-sage-attention global)
+```
+
+| piece | setting | note |
+|---|---|---|
+| Turbo LoRA | `minimax_h3_turbo_v4_step600_ema_pruned_comfyui`, strength 1.0 | 20 → 10 steps |
+| sampler / scheduler | **euler / beta** | the LoRA is distilled for these, not `res_multistep/simple` |
+| `MiniMaxH3SigmaShift` | video 12.0, audio 5.0 | **not optional** — wrong audio scheduling blows the audio out |
+| Spectrum | warmup 3, degree 2, window 2.0, flex 3.0, tail 1 | stock warmup 5 forecasts only ~2 of 10 steps |
+| EasyCache | threshold 0.2 | but see the `end_percent 0.70` section below |
+
+### The LoRA does apply to the quantized `int8_convrot` checkpoint
+
+This was the thing most likely to fail silently. drbaph's `*_pruned_comfyui` conversions
+carry `target_adaln_input_dimension: 8` (against 2688 in the source) specifically for the
+pruned ComfyUI checkpoint. Verified two ways: **208 / 208** LoRA target modules match DiT
+keys by safetensors header, and ComfyUI logs `208 patches attached` at load.
+
+**If that line ever reads `0 patches attached`, the LoRA is doing nothing** and you are
+running an undistilled model at 10 steps. Check it before trusting a fast run.
+
+### 10 steps is the floor — 6 clips the audio, 4 disables Spectrum
+
+Controlled ladder: same seed, same cached conditioning and init latent, only step count varied.
+
+| steps | sample | decode | transformer calls | bitrate | audio peak |
+|---|---:|---:|---|---:|---:|
+| **10** | 186.1 s | 60.0 s | 7 actual + 3 forecast | 2.12 Mbps | −2.1 dB |
+| 6 | 143.4 s | 55.0 s | 5 actual + 1 forecast | 2.89 Mbps | **−0.0 dB** |
+| 4 | 110.5 s | 50.0 s | **4 actual + 0 forecast** | 2.28 Mbps | −3.7 dB |
+
+Two independent reasons to stop at 10:
+
+1. **6 steps clips the audio at digital full scale** (−0.0 dB peak). 4 steps did *not*
+   clip, so this is a schedule interaction rather than a monotonic cliff — measure it, do
+   not assume. `ffmpeg -i clip.mp4 -af volumedetect -f null /dev/null`.
+2. **Below 6 steps any forecast/cache accelerator is dead weight.** With `warmup_steps 3`
+   and `tail_actual_steps 1`, a 4-step schedule is entirely warmup plus tail — the runtime
+   logs `actual_steps=4 forecast_steps=0`. You pay the wrapper for zero skips.
+
+Solving across the three runs: **~23.5 s per actual transformer call, 16–37 s DiT staging.**
+
+### Storage: the earlier "moving the model off the HDD is not worth it" conclusion was about the wrong disk
+
+Measured with `dd iflag=direct` on the real checkpoints:
+
+| device | read | 20 GB DiT |
+|---|---:|---:|
+| NVMe (Samsung 970 EVO) | **1.8 GB/s** | ~11 s |
+| SATA SSD (Kingston A400, DRAM-less) | 412 MB/s | ~49 s |
+| HDD RAID1 (2× IronWolf 8TB) | 227 MB/s | ~88 s |
+
+The SATA SSD really is only 1.8× the HDD, which is why moving there saves almost nothing.
+The **NVMe is 7.9×**, and that is a different answer: **encode dropped 90.3 s → 25.0 s (3.6×)**
+because the 15 GB text encoder is re-read every run (`--cache-none` is load-bearing at 31 GB
+of RAM — see below). Working set to move is **40 GB**, not the full 85 GB: the `fl2va` DiT,
+the `nvfp4_awq` encoder and the two VAEs. `ref2va` and the `int8_convrot` encoder can stay
+on spinning disk.
+
+### Measured dead ends — so you do not spend a night on them
+
+| lever | verdict |
+|---|---|
+| **480p render + RealESRGAN ×4 → 720p** | **13% SLOWER.** Sample 186.1 → 75.4 s (−110.7 s), but decode+upscale 60.0 → 205.1 s (+145 s). Rendering at 480p and *keeping* it 480p is ~2×; upscaling back gives the saving away |
+| **SageAttention 2.x** | No Linux wheel exists (PyPI tops out at 1.0.6; woct0rdho's prebuilts are all `win_amd64`). And it would not help: 2.x's speed is the **FP8-PV kernel, sm_89+**; sm_86 falls back to the same INT8-QK/FP16-PV algorithm 1.0.6 already runs |
+| **Sol-Attn** | Every packaged build gates at **SM89**. The 3090 is SM86 |
+| **ClipProj encoder swap** | Retired by the NVMe move — encode is now 25 s of 271 s |
+| **FP8-mixed video VAE** | Only cuts VAE *load*, ~2 s off NVMe |
 
 ## EasyCache skips the steps it cannot see
 
